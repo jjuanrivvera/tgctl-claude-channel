@@ -85,6 +85,9 @@ type server struct {
 	cfg     Config
 	botUser string
 	cmdHook *commandHook
+	// onPollCycle fires after every completed poll attempt (success or error); the
+	// stall watchdog and tests use it as a liveness signal.
+	onPollCycle func()
 }
 
 func (s *server) serve(r io.Reader) error {

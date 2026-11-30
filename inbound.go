@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -105,12 +106,20 @@ func (s *server) runInbound(ctx context.Context) error {
 		saveOffset(s.cfg.OffsetFile, offset)
 	}
 
+	var lastCycle atomic.Int64
+	lastCycle.Store(time.Now().UnixNano())
+	go watchPollStall(ctx, &lastCycle)
+
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		ups, err := getUpdates(ctx, s.cfg, offset)
+		lastCycle.Store(time.Now().UnixNano())
+		if s.onPollCycle != nil {
+			s.onPollCycle()
+		}
 		if err != nil {
 			// Exponential backoff on any error (network, or 409 if a webhook lingers).
 			log.Printf("updates get: %v", err)
@@ -119,7 +128,7 @@ func (s *server) runInbound(ctx context.Context) error {
 				return ctx.Err()
 			case <-time.After(backoff):
 			}
-			if backoff < 15*time.Second {
+			if backoff < pollBackoffMax {
 				backoff *= 2
 			}
 			continue
@@ -336,19 +345,68 @@ func isCommand(text string) bool { return strings.HasPrefix(text, "/") }
 
 // --- tgctl plumbing -------------------------------------------------------------------
 
+// pollTimeoutSecs is the server-side long-poll window handed to tgctl; pollDeadline is
+// the hard client-side limit for one cycle. A network cut can leave tgctl blocked on a
+// dead socket forever (the 29/30-nov 2026 hangs), so the margin over the poll window is
+// what turns "wedged" into "killed and retried".
+const pollTimeoutSecs = 30
+
+var (
+	pollDeadline   = (pollTimeoutSecs + 15) * time.Second
+	pollBackoffMax = 15 * time.Second
+	// stallAfter is how long without a finished cycle before the watchdog logs loudly.
+	// Above pollDeadline + backoffMax so a healthy retry loop never trips it.
+	stallAfter = 90 * time.Second
+)
+
+// watchPollStall logs when the poll loop stops completing cycles for a reason the
+// per-cycle deadline can't cover (e.g. a blocked handler), so the next silent channel
+// leaves a clear line in the log instead of nothing.
+func watchPollStall(ctx context.Context, last *atomic.Int64) {
+	t := time.NewTicker(stallAfter / 3)
+	defer t.Stop()
+	warned := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			idle := time.Since(time.Unix(0, last.Load()))
+			if idle > stallAfter && !warned {
+				log.Printf("poll watchdog: no completed poll cycle in %v (deadline %v); the loop is stuck outside tgctl", idle.Round(time.Second), pollDeadline)
+				warned = true
+			} else if idle <= stallAfter {
+				warned = false
+			}
+		}
+	}
+}
+
 func getUpdates(ctx context.Context, cfg Config, offset int64) ([]update, error) {
-	args := []string{"updates", "get", "-o", "json", "--timeout", "30", "--limit", "100", "--allowed-updates", "message,callback_query"}
+	cycleCtx, cancel := context.WithTimeout(ctx, pollDeadline)
+	defer cancel()
+	args := []string{"updates", "get", "-o", "json", "--timeout", strconv.Itoa(pollTimeoutSecs), "--limit", "100", "--allowed-updates", "message,callback_query"}
 	if offset > 0 {
 		args = append(args, "--offset", strconv.FormatInt(offset, 10))
 	}
-	out, err := tgctlOutput(ctx, cfg, args...)
+	out, err := tgctlOutput(cycleCtx, cfg, args...)
 	if err != nil {
+		if cycleCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			log.Printf("poll cycle exceeded %v; killed tgctl, retrying with backoff", pollDeadline)
+			return nil, fmt.Errorf("tgctl updates get exceeded %v: %w", pollDeadline, err)
+		}
 		return nil, err
 	}
 	return parseUpdates(out)
 }
 
+// startupCallDeadline bounds the one-shot tgctl calls made before polling starts; a
+// wedged one would otherwise stop the poller from ever beginning.
+var startupCallDeadline = 20 * time.Second
+
 func latestOffset(ctx context.Context, cfg Config) int64 {
+	ctx, cancel := context.WithTimeout(ctx, startupCallDeadline)
+	defer cancel()
 	out, err := tgctlOutput(ctx, cfg, "updates", "get", "-o", "json", "--offset", "-1", "--limit", "1")
 	if err != nil {
 		return 0
@@ -361,6 +419,8 @@ func latestOffset(ctx context.Context, cfg Config) int64 {
 }
 
 func deleteWebhook(ctx context.Context, cfg Config) {
+	ctx, cancel := context.WithTimeout(ctx, startupCallDeadline)
+	defer cancel()
 	_, _ = tgctlOutput(ctx, cfg, "webhook", "delete")
 }
 
@@ -368,6 +428,11 @@ func tgctlOutput(ctx context.Context, cfg Config, args ...string) ([]byte, error
 	cmd := exec.CommandContext(ctx, cfg.TgctlBin, args...)
 	cmd.Env = tgctlEnv(cfg.BotToken)
 	cmd.Stderr = os.Stderr
+	// Kill the whole process group: a wedged tgctl (or a child it spawned) keeps the
+	// stdout pipe open, and Output() would wait on it forever even after the kill.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 2 * time.Second
 	return cmd.Output()
 }
 

@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format is based on
 ## [Unreleased]
 
 ### Fixed
+- The long-poll no longer hangs forever after a network cut: each `tgctl updates get` cycle has a hard
+  deadline (poll window + 15 s), the whole tgctl process group is killed on expiry (a wedged child kept
+  the stdout pipe open), startup calls (`webhook delete`, offset probe) are bounded too, and a watchdog
+  logs when the loop stops completing cycles. The retry uses the existing exponential backoff.
 - Channel instances sharing a state directory now use a per-bot `bot-<id>.pid` (the
   bot id from the token, or the `bot_id` from `tgctl auth status` under keyring auth), so starting one bot can no
   longer terminate another bot's live session (#8, part 1). Legacy `bot.pid` pollers
