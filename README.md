@@ -97,8 +97,9 @@ separate state directories.
 
 Claude Code may not keep a server's stderr once it has connected, so the same log also
 goes to `<state-dir>/channel.log` (timestamp and PID per line, panics included, rotated to
-`channel.log.1` past 1 MiB at startup). A `started` line with no later `shutting down`
-means the process was killed outright (`SIGKILL`, out of memory).
+`channel.log.1` past 1 MiB when an instance starts and no other holds it). A `started` line with no later `shutting down`
+means the process was killed outright (`SIGKILL`, out of memory). Runtime panic output is
+written by Go itself and does not pass through token redaction.
 
 `tgctl-claude-channel --version` (`-v` or `version`) and `--help` (`-h`) print and exit
 without starting the channel or touching its state files.

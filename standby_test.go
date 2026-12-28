@@ -183,11 +183,24 @@ func TestOpenLogFileRotates(t *testing.T) {
 	if err := os.WriteFile(path, []byte("older run"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	f, err := openLogFile(dir)
-	if err != nil {
-		t.Fatal(err)
+	open := func() *os.File {
+		f, err := openLogFile(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
 	}
-	_ = f.Close()
+	logFileMaxBytes = 1 << 20
+	other := open() // a live instance
+	defer func() { _ = other.Close() }()
+	logFileMaxBytes = 4
+	second := open()
+	_ = second.Close()
+	if _, err := os.Stat(path + ".1"); !os.IsNotExist(err) {
+		t.Fatalf("rotated while another instance holds the log: %v", err)
+	}
+	_ = other.Close()
+	_ = open().Close()
 	if b, err := os.ReadFile(path + ".1"); err != nil || string(b) != "older run" {
 		t.Fatalf("rotated file = %q, %v", b, err)
 	}

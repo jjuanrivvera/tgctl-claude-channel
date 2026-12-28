@@ -29,7 +29,8 @@ func setupLogging(stateDir string) {
 		return
 	}
 	log.SetOutput(redactingWriter{teeLog{file: f, stderr: os.Stderr}})
-	// Runtime panics bypass the log package.
+	// Runtime panics bypass the log package, and so its token redaction: never panic with an error
+	// that could carry the Bot API URL.
 	if err := debug.SetCrashOutput(f, debug.CrashOptions{}); err != nil {
 		log.Printf("crash output not captured in the log file: %v", err)
 	}
@@ -37,17 +38,35 @@ func setupLogging(stateDir string) {
 	log.Printf("started version=%s ppid=%d cwd=%s", version, os.Getppid(), cwd)
 }
 
+// openLogFile leaves a shared lock on the file for the life of the process. Rotation needs the
+// exclusive one, so it never renames the file out from under another instance's descriptor.
 func openLogFile(stateDir string) (*os.File, error) {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(stateDir, logFileName)
-	if st, err := os.Stat(path); err == nil && st.Size() > logFileMaxBytes {
-		if err := os.Rename(path, path+".1"); err != nil {
-			return nil, err
+	open := func() (*os.File, error) { return os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) }
+	f, err := open()
+	if err != nil {
+		return nil, err
+	}
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+		if st, err := f.Stat(); err == nil && st.Size() > logFileMaxBytes {
+			err = os.Rename(path, path+".1")
+			_ = f.Close()
+			if err != nil {
+				return nil, err
+			}
+			if f, err = open(); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // teeLog writes each line to the file first and ignores failures on either side, so a dead
