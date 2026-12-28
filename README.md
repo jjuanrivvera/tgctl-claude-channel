@@ -87,12 +87,18 @@ For an always-on VPS deployment (systemd, headless launch), see [`deploy/DEPLOY.
 | `TGCTL_CHANNEL_BUSY_NOTICE_TEXT` | no | Override for the busy-notice text (default is a Spanish "session busy / queued" message). |
 | `TGCTL_BIN` | no | Path to the `tgctl` binary (default `tgctl`). |
 
-Each instance keeps its PID in `bot-<bot_id>.pid` in the state directory and replaces only
-an earlier poller for the same bot: `<id>` is the numeric bot id when `TGCTL_TOKEN` is
-set, or the `bot_id` from `tgctl auth status` in keyring mode. A legacy `bot.pid` is
-replaced only if the process environment confirms the same bot (requires readable
-Linux `/proc`); otherwise it is never signaled. Keyring instances still share the
-default poll cursor, so give concurrent keyring instances separate state directories.
+Only one instance per cursor file polls Telegram, guarded by an advisory lock. A second
+instance (typically a nested `claude` started below a directory whose `.mcp.json`
+registers the channel) **stands by**: its tools work, it does not poll or bind the inject
+port, and it takes over only if the poller exits. No instance ever signals another. The
+poller records its PID in `bot-<bot_id>.pid`, for diagnostics only. Keyring instances
+share the default poll cursor, so give concurrent keyring instances of *different* bots
+separate state directories.
+
+Claude Code may not keep a server's stderr once it has connected, so the same log also
+goes to `<state-dir>/channel.log` (timestamp and PID per line, panics included, rotated to
+`channel.log.1` past 1 MiB at startup). A `started` line with no later `shutting down`
+means the process was killed outright (`SIGKILL`, out of memory).
 
 `tgctl-claude-channel --version` (`-v` or `version`) and `--help` (`-h`) print and exit
 without starting the channel or touching its state files.

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -234,6 +235,7 @@ func main() {
 
 	cfg := loadConfig()
 	setLiveToken(cfg.BotToken)
+	setupLogging(cfg.StateDir)
 	keyringBotID := ""
 	if cfg.BotToken == "" {
 		probeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -246,7 +248,6 @@ func main() {
 		keyringBotID = st.BotID
 	}
 	cfg.PIDIdentity = pidIdentity(cfg.BotToken, keyringBotID)
-	writePID(cfg.StateDir, cfg.PIDIdentity)
 
 	tg := tgctlTransport{bin: cfg.TgctlBin, token: cfg.BotToken}
 	ackVal, ackSet := os.LookupEnv("TGCTL_CHANNEL_ACK_REACTION")
@@ -267,6 +268,15 @@ func main() {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	srv.onPrimary = func() {
+		pidMu.Lock()
+		defer pidMu.Unlock()
+		if ctx.Err() != nil {
+			return // shutdown already removed the PID file; do not leave a new one behind
+		}
+		writePID(cfg.StateDir, cfg.PIDIdentity)
+		go srv.runInject()
+	}
 	installShutdown(cfg, cancel)
 	go watchdog(cfg, cancel)
 
@@ -275,7 +285,6 @@ func main() {
 			log.Printf("inbound stopped: %v", err)
 		}
 	}()
-	go srv.runInject()
 
 	// Blocks until Claude Code closes the MCP pipe (stdin EOF). Then clean up so we
 	// don't leave a poller holding the bot token (a 409 for the next session).
@@ -334,7 +343,10 @@ func watchdog(cfg Config, cancel context.CancelFunc) {
 	}
 }
 
-var shutdownOnce = make(chan struct{}, 1)
+var (
+	shutdownOnce = make(chan struct{}, 1)
+	pidMu        sync.Mutex // orders the poller's PID write against its removal on shutdown
+)
 
 func shutdown(cfg Config, cancel context.CancelFunc, reason string) {
 	select {
@@ -344,7 +356,9 @@ func shutdown(cfg Config, cancel context.CancelFunc, reason string) {
 	}
 	log.Printf("shutting down: %s", reason)
 	cancel() // cancels the poll context → kills the in-flight tgctl subprocess
+	pidMu.Lock()
 	removePID(cfg.StateDir, cfg.PIDIdentity)
+	pidMu.Unlock()
 	// Give the cancelled subprocess a moment to die, then exit.
 	go func() { time.Sleep(time.Second); os.Exit(0) }()
 	os.Exit(0)

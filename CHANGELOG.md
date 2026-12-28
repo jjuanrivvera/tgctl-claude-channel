@@ -6,7 +6,19 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+- The log is also written to `<state-dir>/channel.log`, including runtime panics, so the reason a
+  channel exited survives after Claude Code stops recording its stderr.
+
+### Changed
+- A second instance for the same bot no longer replaces the first: it stands by (tools only, no
+  polling, no inject listener) and takes over if the poller exits. The first instance now wins.
+
 ### Fixed
+- A nested `claude` run inside a channel session (e.g. `claude -p` from a script in a subdirectory)
+  spawned a second channel that sent SIGTERM to the live one and then exited, leaving the bot unread
+  with no error shown.
+- A closed stderr pipe no longer kills the channel with SIGPIPE on the next log line.
 - The long-poll no longer hangs forever after a network cut: each `tgctl updates get` cycle has a hard
   deadline (poll window + 15 s), the whole tgctl process group is killed on expiry (a wedged child kept
   the stdout pipe open), startup calls (`webhook delete`, offset probe) are bounded too, and a watchdog

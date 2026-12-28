@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -90,13 +91,14 @@ type callbackQuery struct {
 // needs no public endpoint (no webhook, no tunnel, immune to edge WAFs). getUpdates
 // and a webhook are mutually exclusive, so we clear any webhook first.
 func (s *server) runInbound(ctx context.Context) error {
-	// Refuse to poll if another live instance already holds this cursor — better a clear
-	// error than two pollers clobbering one offset into the re-delivery loop of #3.
-	unlock, err := lockOffsetFile(s.cfg.OffsetFile)
+	unlock, err := s.awaitPollLock(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if s.onPrimary != nil {
+		s.onPrimary()
+	}
 
 	deleteWebhook(ctx, s.cfg)
 
@@ -142,6 +144,36 @@ func (s *server) runInbound(ctx context.Context) error {
 		}
 		if len(ups) > 0 {
 			saveOffset(s.cfg.OffsetFile, offset)
+		}
+	}
+}
+
+// awaitPollLock returns once this instance is the only poller of its cursor, since two would
+// clobber it into the re-delivery loop of #3. A second instance is routine (any `claude` started
+// below a directory whose .mcp.json registers the channel spawns one), so it stands by: its MCP
+// tools keep working, and it takes over only if the holder exits.
+func (s *server) awaitPollLock(ctx context.Context) (func(), error) {
+	waiting := false
+	for {
+		unlock, err := lockOffsetFile(s.cfg.OffsetFile)
+		if err == nil {
+			if waiting {
+				log.Printf("standby over: the previous poller is gone, this instance polls now")
+			}
+			return unlock, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, err
+		}
+		if !waiting {
+			waiting = true
+			log.Printf("standing by, not polling (poller pid=%s holds %s): tools work, takes over if it exits",
+				readPID(s.cfg.StateDir, s.cfg.PIDIdentity), s.cfg.OffsetFile)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(standbyRetry):
 		}
 	}
 }
@@ -354,6 +386,7 @@ const pollTimeoutSecs = 30
 var (
 	pollDeadline   = (pollTimeoutSecs + 15) * time.Second
 	pollBackoffMax = 15 * time.Second
+	standbyRetry   = 2 * time.Second
 	// stallAfter is how long without a finished cycle before the watchdog logs loudly.
 	// Above pollDeadline + backoffMax so a healthy retry loop never trips it.
 	stallAfter = 90 * time.Second

@@ -88,6 +88,9 @@ type server struct {
 	// onPollCycle fires after every completed poll attempt (success or error); the
 	// stall watchdog and tests use it as a liveness signal.
 	onPollCycle func()
+	// onPrimary fires once this instance owns the poll lock. Anything that only one instance
+	// per bot may do belongs here, not in startup.
+	onPrimary func()
 }
 
 func (s *server) serve(r io.Reader) error {
